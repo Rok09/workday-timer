@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-WorkDay Timer  —  Aesthetic wallpaper stopwatch for a 9-hour workday.
+WorkDay Timer  —  Aesthetic wallpaper stopwatch + GitHub contribution graph.
 
-Records the first login time each day; updates your desktop wallpaper
-with a glowing circular timer every 60 seconds.
+Records first login time each day; updates wallpaper every 60 seconds.
+Contribution graph refreshes every hour from GitHub.
 
 Usage:
   python workday_timer.py             # Run (or resume today's timer)
@@ -29,12 +29,17 @@ from pathlib import Path
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Configuration
 # ═══════════════════════════════════════════════════════════════════════════════
-WORK_HOURS     = 9            # Target hours per day
-UPDATE_SECS    = 60           # Wallpaper refresh interval (seconds)
-STATE_FILE     = Path.home() / ".workday_timer.json"
-WALLPAPER_FILE = Path.home() / ".workday_wallpaper.png"
-TASK_NAME      = "WorkDayTimer"
-SCRIPT_PATH    = Path(__file__).resolve()
+WORK_HOURS          = 9
+UPDATE_SECS         = 60
+CONTRIB_REFRESH_SEC = 3600          # Re-fetch GitHub data every hour
+
+STATE_FILE          = Path.home() / ".workday_timer.json"
+WALLPAPER_FILE      = Path.home() / ".workday_wallpaper.png"
+CONTRIB_CACHE_FILE  = Path.home() / ".workday_contributions.json"
+TASK_NAME           = "WorkDayTimer"
+SCRIPT_PATH         = Path(__file__).resolve()
+GH_CLI              = "C:/Program Files/GitHub CLI/gh.exe"
+GH_USERNAME         = "Rok09"       # Your GitHub username
 
 # Palette  (R, G, B)
 C_BG      = (8,   8,   16)
@@ -45,8 +50,17 @@ C_WHITE   = (240, 245, 255)
 C_GREY    = (110, 110, 155)
 C_DIM     = (35,  35,  60)
 
+# GitHub contribution square colors (matching github.com)
+C_CONTRIB = [
+    (22,  27,  34),    # 0  — empty
+    (14,  68,  41),    # 1-3  — light green
+    (0,   109, 50),    # 4-6  — medium green
+    (38,  166, 65),    # 7-9  — bright green
+    (57,  211, 83),    # 10+  — brightest
+]
+
 # ═══════════════════════════════════════════════════════════════════════════════
-#  State  (persist first-login time across restarts)
+#  State
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _load() -> dict:
@@ -68,6 +82,58 @@ def get_login_time(reset: bool = False) -> datetime.datetime:
         _save({"date": today, "login_time": t.isoformat()})
         return t
     return datetime.datetime.fromisoformat(state["login_time"])
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  GitHub contributions
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def fetch_contributions() -> dict:
+    """Fetch contribution calendar via gh CLI GraphQL. Returns raw calendar dict."""
+    query = (
+        '{user(login:"%s"){'
+        'contributionsCollection{'
+        'contributionCalendar{'
+        'totalContributions '
+        'weeks{contributionDays{contributionCount date}}'
+        '}}}}'
+    ) % GH_USERNAME
+    try:
+        res = subprocess.run(
+            [GH_CLI, "api", "graphql", "-f", f"query={query}"],
+            capture_output=True, text=True, timeout=15
+        )
+        if res.returncode == 0:
+            raw = json.loads(res.stdout)
+            return raw["data"]["user"]["contributionsCollection"]["contributionCalendar"]
+    except Exception as e:
+        print(f"\n  [contrib] fetch error: {e}")
+    return {}
+
+def get_contributions() -> dict:
+    """Return cached contribution data, refreshing if older than CONTRIB_REFRESH_SEC."""
+    if CONTRIB_CACHE_FILE.exists():
+        try:
+            cached = json.loads(CONTRIB_CACHE_FILE.read_text())
+            age = (datetime.datetime.now() -
+                   datetime.datetime.fromisoformat(cached["cached_at"])).total_seconds()
+            if age < CONTRIB_REFRESH_SEC:
+                return cached["data"]
+        except Exception:
+            pass
+    data = fetch_contributions()
+    if data:
+        CONTRIB_CACHE_FILE.write_text(json.dumps({
+            "cached_at": datetime.datetime.now().isoformat(),
+            "data": data
+        }))
+    return data
+
+def contrib_color(count: int) -> tuple:
+    if count == 0:   return C_CONTRIB[0]
+    if count <= 3:   return C_CONTRIB[1]
+    if count <= 6:   return C_CONTRIB[2]
+    if count <= 9:   return C_CONTRIB[3]
+    return C_CONTRIB[4]
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Windows helpers
@@ -102,7 +168,6 @@ def center_text(draw, cx: int, y: int, text: str, font, color) -> int:
     return bb[3] - bb[1]
 
 def glow_arc(img: Image.Image, cx, cy, radius, width, a0, a1, color) -> Image.Image:
-    """Draw a glowing arc via RGBA compositing + blur."""
     if a1 <= a0:
         return img
     W, H  = img.size
@@ -112,26 +177,21 @@ def glow_arc(img: Image.Image, cx, cy, radius, width, a0, a1, color) -> Image.Im
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ld    = ImageDraw.Draw(layer)
 
-    # Soft halo
     steps = max(4, spread // 3)
     for i in range(steps):
         alpha = int(55 * i / steps)
-        ro_range = range(-(width + i * 2), width + i * 2 + 1, 3)
-        for ro in ro_range:
+        for ro in range(-(width + i * 2), width + i * 2 + 1, 3):
             rv = radius + ro
-            if rv < 1:
-                continue
+            if rv < 1: continue
             ld.arc([cx-rv, cy-rv, cx+rv, cy+rv],
                    start=a0, end=a1, fill=(r, g, b, alpha), width=2)
 
     layer = layer.filter(ImageFilter.GaussianBlur(radius=max(2, width // 2)))
 
-    # Crisp arc on top of glow
     sd = ImageDraw.Draw(layer)
     for ro in range(-width // 2, width // 2 + 1):
         rv = radius + ro
-        if rv < 1:
-            continue
+        if rv < 1: continue
         sd.arc([cx-rv, cy-rv, cx+rv, cy+rv],
                start=a0, end=a1, fill=(r, g, b, 255), width=2)
 
@@ -146,13 +206,11 @@ _STARS = None
 
 def _build_stars(W, H, n=280):
     rng = random.Random(0xCAFE_BABE)
-    return [
-        (rng.randint(0, W-1), rng.randint(0, H-1),
-         rng.randint(0, 1),   rng.randint(18, 65))
-        for _ in range(n)
-    ]
+    return [(rng.randint(0, W-1), rng.randint(0, H-1),
+             rng.randint(0, 1), rng.randint(18, 65)) for _ in range(n)]
 
-def render(login_time: datetime.datetime, W: int, H: int) -> Image.Image:
+def render(login_time: datetime.datetime, W: int, H: int,
+           contrib: dict) -> Image.Image:
     global _STARS
     if _STARS is None:
         _STARS = _build_stars(W, H)
@@ -170,90 +228,146 @@ def render(login_time: datetime.datetime, W: int, H: int) -> Image.Image:
 
     hrs, r1    = divmod(total_s, 3600)
     mins, secs = divmod(r1, 60)
+    end_time   = login_time + datetime.timedelta(hours=WORK_HOURS)
+    rem_s      = max(0, int((end_time - now).total_seconds()))
+    rh, r2     = divmod(rem_s, 3600)
+    rm, _      = divmod(r2, 60)
 
-    end_time = login_time + datetime.timedelta(hours=WORK_HOURS)
-    rem_s    = max(0, int((end_time - now).total_seconds()))
-    rh, r2   = divmod(rem_s, 3600)
-    rm, _    = divmod(r2, 60)
-
-    cx, cy  = W // 2, H // 2
-    ring_r  = int(min(W, H) * 0.27)
-    ring_w  = max(8, ring_r // 18)
+    # Timer sits slightly above center to make room for contribution graph
+    cx     = W // 2
+    cy     = H * 9 // 20
+    ring_r = int(min(W, H) * 0.25)
+    ring_w = max(8, ring_r // 18)
 
     # ── Star field ────────────────────────────────────────────────────────────
     for sx, sy, sr, sv in _STARS:
-        draw.ellipse([sx-sr, sy-sr, sx+sr, sy+sr], fill=(sv, sv, min(255, sv+15)))
+        draw.ellipse([sx-sr, sy-sr, sx+sr, sy+sr],
+                     fill=(sv, sv, min(255, sv + 15)))
 
-    # ── Ring background track ─────────────────────────────────────────────────
+    # ── Ring background ───────────────────────────────────────────────────────
     for ro in range(-ring_w // 2, ring_w // 2 + 1):
         rv = ring_r + ro
         draw.arc([cx-rv, cy-rv, cx+rv, cy+rv], 0, 360, fill=C_RING_BG, width=1)
 
-    # ── 9-hour tick marks ─────────────────────────────────────────────────────
+    # ── Hour tick marks (9) ───────────────────────────────────────────────────
     for i in range(9):
-        rad    = math.radians(-90 + i * 40)
-        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        rad = math.radians(-90 + i * 40)
+        ca, sa = math.cos(rad), math.sin(rad)
         inner  = ring_r - ring_w - 6
         outer  = ring_r + ring_w + 6
         tick_c = accent if (i / 9) < progress else C_DIM
-        draw.line(
-            [(cx + inner*cos_a, cy + inner*sin_a),
-             (cx + outer*cos_a, cy + outer*sin_a)],
-            fill=tick_c, width=3
-        )
+        draw.line([(cx + inner*ca, cy + inner*sa),
+                   (cx + outer*ca, cy + outer*sa)], fill=tick_c, width=3)
 
     # ── Glowing progress arc ──────────────────────────────────────────────────
     if progress > 0:
-        end_a = -90 + 360 * progress
-        img   = glow_arc(img, cx, cy, ring_r, ring_w, -90, end_a, accent)
-        draw  = ImageDraw.Draw(img)
+        img  = glow_arc(img, cx, cy, ring_r, ring_w, -90, -90 + 360 * progress, accent)
+        draw = ImageDraw.Draw(img)
 
-    # ── Moving end-cap dot ────────────────────────────────────────────────────
+    # ── End-cap dot ───────────────────────────────────────────────────────────
     if 0 < progress < 1.0:
-        a      = math.radians(-90 + 360 * progress)
-        cap_x  = cx + ring_r * math.cos(a)
-        cap_y  = cy + ring_r * math.sin(a)
-        rc     = ring_w // 2 + 3
-        draw.ellipse([cap_x-rc, cap_y-rc, cap_x+rc, cap_y+rc], fill=accent)
+        a = math.radians(-90 + 360 * progress)
+        cx2, cy2 = cx + ring_r * math.cos(a), cy + ring_r * math.sin(a)
+        rc = ring_w // 2 + 3
+        draw.ellipse([cx2-rc, cy2-rc, cx2+rc, cy2+rc], fill=accent)
 
-    # ── Fonts (proportional to ring size) ────────────────────────────────────
+    # ── Fonts ─────────────────────────────────────────────────────────────────
     f_time  = best_font(max(24, ring_r // 3),  bold=True)
     f_label = best_font(max(14, ring_r // 9))
     f_small = best_font(max(11, ring_r // 12))
+    f_tiny  = best_font(max(10, ring_r // 14))
 
-    # ── Date  (top of screen) ─────────────────────────────────────────────────
-    center_text(draw, cx, H // 14,
+    # ── Date (top) ────────────────────────────────────────────────────────────
+    center_text(draw, cx, H // 16,
                 now.strftime("%A,  %d %B %Y"), f_label, C_GREY)
 
-    # ── "ELAPSED" label ───────────────────────────────────────────────────────
-    label_y = cy - ring_r // 2 - ring_r // 5
-    center_text(draw, cx, label_y, "E L A P S E D", f_small, C_GREY)
+    # ── "ELAPSED" ─────────────────────────────────────────────────────────────
+    center_text(draw, cx, cy - ring_r // 2 - ring_r // 5,
+                "E L A P S E D", f_small, C_GREY)
 
-    # ── Main HH:MM:SS ─────────────────────────────────────────────────────────
+    # ── HH:MM:SS ──────────────────────────────────────────────────────────────
     time_str = f"{hrs:02d}:{mins:02d}:{secs:02d}"
-    bb  = draw.textbbox((0, 0), time_str, font=f_time)
-    tw  = bb[2] - bb[0]
-    th  = bb[3] - bb[1]
-    draw.text((cx - tw // 2, cy - th // 2), time_str,
-              font=f_time, fill=accent if done else C_WHITE)
+    bb = draw.textbbox((0, 0), time_str, font=f_time)
+    draw.text((cx - (bb[2]-bb[0]) // 2, cy - (bb[3]-bb[1]) // 2),
+              time_str, font=f_time, fill=accent if done else C_WHITE)
 
-    # ── Progress percentage ───────────────────────────────────────────────────
-    pct_y = cy + ring_r // 2 + ring_r // 10
-    center_text(draw, cx, pct_y, f"{int(progress * 100)}%", f_label, accent)
+    # ── Progress % ────────────────────────────────────────────────────────────
+    center_text(draw, cx, cy + ring_r // 2 + ring_r // 10,
+                f"{int(progress * 100)}%", f_label, accent)
 
     # ── Info row ──────────────────────────────────────────────────────────────
-    info_y = cy + ring_r + ring_r // 5
+    info_y = cy + ring_r + ring_r // 6
     if done:
-        center_text(draw, cx, info_y,
-                    "Workday complete!  Great work.", f_label, C_GREEN)
+        center_text(draw, cx, info_y, "Workday complete!  Great work.", f_label, C_GREEN)
     else:
-        center_text(draw, cx, info_y,
-                    f"{rh}h {rm:02d}m remaining", f_label, accent)
+        center_text(draw, cx, info_y, f"{rh}h {rm:02d}m remaining", f_label, accent)
 
-    sub_y = info_y + ring_r // 7
-    center_text(draw, cx, sub_y,
-                f"Login {login_time.strftime('%H:%M')}  ·  End {end_time.strftime('%H:%M')}",
+    center_text(draw, cx, info_y + ring_r // 7,
+                f"Login {login_time.strftime('%H:%M')}  .  End {end_time.strftime('%H:%M')}",
                 f_small, C_GREY)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  GitHub Contribution Graph
+    # ═══════════════════════════════════════════════════════════════════════════
+    weeks = contrib.get("weeks", [])
+    total_contrib = contrib.get("totalContributions", 0)
+
+    if weeks:
+        cell  = max(8,  H // 110)   # ~9-10px per cell on 1080p
+        gap   = max(1,  cell // 5)
+        step  = cell + gap
+        radius = max(1, cell // 5)
+
+        grid_w = len(weeks) * step
+        grid_h = 7 * step
+        left_x = cx - grid_w // 2
+
+        # Section label
+        section_y = info_y + ring_r // 4
+        label_str = f"GitHub  {GH_USERNAME}  .  {total_contrib:,} contributions this year"
+        center_text(draw, cx, section_y, label_str, f_small, C_GREY)
+
+        # Thin separator line
+        line_y = section_y + ring_r // 10
+        draw.line([(left_x, line_y), (left_x + grid_w, line_y)],
+                  fill=C_DIM, width=1)
+
+        # Month labels
+        month_names = ["Jan","Feb","Mar","Apr","May","Jun",
+                       "Jul","Aug","Sep","Oct","Nov","Dec"]
+        month_y  = line_y + 6
+        prev_mon = None
+        for w_idx, week in enumerate(weeks):
+            if week["contributionDays"]:
+                mon = week["contributionDays"][0]["date"][5:7]
+                if mon != prev_mon:
+                    prev_mon = mon
+                    mx = left_x + w_idx * step
+                    draw.text((mx, month_y), month_names[int(mon)-1],
+                              font=f_tiny, fill=C_GREY)
+
+        # Contribution squares
+        grid_y = month_y + step + 2
+        for w_idx, week in enumerate(weeks):
+            for d_idx, day in enumerate(week["contributionDays"]):
+                x = left_x + w_idx * step
+                y = grid_y  + d_idx * step
+                c = contrib_color(day["contributionCount"])
+                draw.rounded_rectangle([x, y, x+cell, y+cell],
+                                       radius=radius, fill=c)
+
+        # Today's count callout
+        today_str = datetime.date.today().isoformat()
+        today_count = 0
+        for week in weeks:
+            for day in week["contributionDays"]:
+                if day["date"] == today_str:
+                    today_count = day["contributionCount"]
+        if today_count > 0:
+            callout = f"+{today_count} today"
+            x_call  = left_x + grid_w + 8
+            y_call  = grid_y + grid_h // 2
+            draw.text((x_call, y_call), callout, font=f_tiny, fill=C_GREEN)
 
     return img
 
@@ -267,18 +381,28 @@ def run_timer(login_time: datetime.datetime):
     print(f"  Login  : {login_time.strftime('%H:%M:%S')}")
     print(f"  End at : {end_t.strftime('%H:%M:%S')}")
     print(f"  Screen : {W}x{H}  |  refresh every {UPDATE_SECS}s")
+    print(f"  Fetching GitHub contributions...")
+
+    contrib      = get_contributions()
+    contrib_at   = datetime.datetime.now()
+    total        = contrib.get("totalContributions", "?")
+    print(f"  Contributions this year: {total}")
     print(f"  Press Ctrl+C to stop\n")
 
     while True:
         try:
-            img = render(login_time, W, H)
+            # Refresh contributions every hour
+            if (datetime.datetime.now() - contrib_at).total_seconds() > CONTRIB_REFRESH_SEC:
+                contrib    = get_contributions()
+                contrib_at = datetime.datetime.now()
+
+            img = render(login_time, W, H, contrib)
             img.save(str(WALLPAPER_FILE))
             apply_wallpaper(WALLPAPER_FILE)
 
             now = datetime.datetime.now()
             s   = max(0, int((now - login_time).total_seconds()))
-            h, r = divmod(s, 3600)
-            m, sc = divmod(r, 60)
+            h, r = divmod(s, 3600); m, sc = divmod(r, 60)
             pct  = min(100, int(s / (WORK_HOURS * 3600) * 100))
             print(f"\r  [{now.strftime('%H:%M:%S')}]  {h:02d}:{m:02d}:{sc:02d} elapsed  ({pct}%)    ",
                   end="", flush=True)
@@ -296,7 +420,6 @@ def install():
     pyw = py.parent / "pythonw.exe"
     exe = str(pyw if pyw.exists() else py)
 
-    # VBS launcher — runs python hidden (no console window)
     vbs = WALLPAPER_FILE.parent / "workday_timer_run.vbs"
     vbs.write_text(
         f'CreateObject("WScript.Shell").Run "{exe} ""{SCRIPT_PATH}""", 0, False\n'
@@ -307,13 +430,12 @@ def install():
          "/TN", TASK_NAME,
          "/TR", f'wscript.exe "{vbs}"',
          "/SC", "ONLOGON",
-         "/DELAY", "0:00:20"],   # 20-second grace after login
+         "/DELAY", "0:00:20"],
         capture_output=True, text=True
     )
     if res.returncode == 0:
         print(f"  Task Scheduler: '{TASK_NAME}' will run silently at every login.")
     else:
-        # Fallback: Windows Startup folder
         startup = (
             Path(os.environ.get("APPDATA", ""))
             / "Microsoft/Windows/Start Menu/Programs/Startup"
@@ -321,10 +443,8 @@ def install():
         dst = startup / "WorkDayTimer.vbs"
         dst.write_text(vbs.read_text())
         print(f"  Fallback: placed in Startup folder -> {dst}")
-        if res.stderr.strip():
-            print(f"  (schtasks said: {res.stderr.strip()})")
 
-    print(f"  VBS launcher   : {vbs}")
+    print(f"  VBS launcher: {vbs}")
 
 def uninstall():
     res = subprocess.run(
@@ -332,8 +452,7 @@ def uninstall():
         capture_output=True, text=True
     )
     print("  Removed from Task Scheduler." if res.returncode == 0
-          else f"  Not found in Task Scheduler: {res.stderr.strip()}")
-
+          else f"  Not found: {res.stderr.strip()}")
     startup = (
         Path(os.environ.get("APPDATA", ""))
         / "Microsoft/Windows/Start Menu/Programs/Startup/WorkDayTimer.vbs"
@@ -349,7 +468,7 @@ def uninstall():
 def main():
     args = set(sys.argv[1:])
     print("-" * 50)
-    print("  WorkDay Timer")
+    print("  WorkDay Timer  +  GitHub Contributions")
     print("-" * 50)
 
     if "--install"   in args: install();   return
