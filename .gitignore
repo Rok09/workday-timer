@@ -1,0 +1,9 @@
+# State & generated files
+.workday_timer.json
+.workday_wallpaper.png
+workday_timer_run.vbs
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
